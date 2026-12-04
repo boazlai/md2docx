@@ -29,22 +29,19 @@ export async function renderMdDocxFile(
 	if (!parsed.ok) {
 		throw new Error(parsed.error)
 	}
+	for (const warning of parsed.warnings) {
+		console.warn(`Warning: ${warning}`)
+	}
 
 	if (parsed.config?.css?.length) {
 		throw new Error(
-			"md-docx does not accept CSS. Configure global Word styles under the 'docx.style' frontmatter key.",
+			"md-docx does not accept CSS. Configure global Word styles under the 'style' frontmatter key.",
 		)
 	}
 
 	if (parsed.config?.pages !== undefined) {
 		throw new Error(
 			'md-docx does not support page fitting or the pages frontmatter field',
-		)
-	}
-
-	if (parsed.config?.style !== undefined) {
-		throw new Error(
-			"md-docx does not support Resumx 'style' values. Configure global Word styles under 'docx.style'.",
 		)
 	}
 
@@ -76,9 +73,10 @@ export async function renderMdDocxFile(
 	}
 
 	const outputPath = getOutputPath(inputPath, requestedOutput)
+	const style = parsed.config?.style ?? parsed.config?.docx?.style
 	const document = await renderMarkdownToDocx(
 		parsed.content,
-		parsed.config?.docx?.style,
+		style,
 	)
 
 	await mkdir(dirname(outputPath), { recursive: true })

@@ -22,35 +22,38 @@ end in `.docx`.
 ## Markdown and styling
 
 The renderer supports paragraphs, headings, lists, Markdown tables, definition
-lists, bold, italic, underline, links, and nested lists. A blank Markdown line
-is preserved as an empty Word paragraph.
+lists, inline formatting, links, scoped style attributes, and page breaks. A
+blank Markdown line is preserved as an empty Word paragraph.
 
 Use `&nbsp;` to insert a manual Word tab. Repeated entities insert repeated tab
 characters. Definition-list labels use a left tab stop; labels are not bold
 unless the Markdown makes them bold.
 
-Supported block classes are `{.underline}`, `{.indent}`, and
-`{.justify-center}`. `.indent` applies a whole-paragraph left indent. When
-adjacent lines have block attributes, each line gets its own Word paragraph
-without requiring a blank line between them.
+Style attributes can be set globally in `style` frontmatter, on a line with
+`{text-align: center, indent: 2}`, or on inline text with
+`[highlighted text]{highlight: red}`. Inline text can also use
+`**bold**`, `_italic_`, `*underline*`, `~~strikethrough~~`, and
+`==yellow highlight==`. Use `:::page-break:::` on its own line to start a new
+page. See the [Markdown-to-DOCX guide](docs/guide/md-docx.md) for supported
+attributes and values.
 
 Document-wide Word settings can be supplied in YAML frontmatter:
 
 ```yaml
 ---
-docx:
-  style:
-    font-family: Times New Roman
-    font-size: 12
-    line-height: 1.15
-    paragraph-spacing: 0
-    page-size: A4
-    orientation: portrait
-    margins:
-      top: 2.54
-      right: 2.54
-      bottom: 2.54
-      left: 2.54
+style:
+  font-family: Times New Roman
+  font-size: 12
+  line-height: 1.15
+  text-align: left
+  paragraph-spacing: 0
+  page-size: A4
+  orientation: portrait
+  margins:
+    top: 2.54
+    right: 2.54
+    bottom: 2.54
+    left: 2.54
 ---
 # Board Meeting Minutes
 ```

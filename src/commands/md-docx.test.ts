@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +8,7 @@ describe('renderMdDocxFile', () => {
 	let tempDir: string | undefined
 
 	afterEach(async () => {
+		vi.restoreAllMocks()
 		if (tempDir) await rm(tempDir, { recursive: true, force: true })
 		tempDir = undefined
 	})
@@ -44,16 +45,37 @@ describe('renderMdDocxFile', () => {
 		)
 	})
 
-	it('rejects Resumx style frontmatter instead of treating it as Word styling', async () => {
+	it('uses top-level style frontmatter as global Word styling', async () => {
 		tempDir = await mkdtemp(join(tmpdir(), 'md-docx-'))
 		const inputPath = join(tempDir, 'minutes.md')
 		await writeFile(
 			inputPath,
-			'---\nstyle:\n  font-family: Arial\n---\n# Meeting Minutes',
+			'---\nstyle:\n  font-family: Arial\n  text-align: center\n---\n# Meeting Minutes',
 		)
 
-		await expect(renderMdDocxFile(inputPath)).rejects.toThrow(
-			"md-docx does not support Resumx 'style' values",
+		await expect(renderMdDocxFile(inputPath)).resolves.toBe(
+			join(tempDir, 'minutes.docx'),
+		)
+	})
+
+	it('warns about unrecognized global style keys and values and still renders', async () => {
+		tempDir = await mkdtemp(join(tmpdir(), 'md-docx-'))
+		const inputPath = join(tempDir, 'minutes.md')
+		await writeFile(
+			inputPath,
+			'---\nstyle:\n  text-align: diagonal\n  heading-color: red\n---\n# Meeting Minutes',
+		)
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+		await expect(renderMdDocxFile(inputPath)).resolves.toBe(
+			join(tempDir, 'minutes.docx'),
+		)
+		expect(warning).toHaveBeenCalledTimes(2)
+		expect(warning).toHaveBeenCalledWith(
+			'Warning: Invalid value for style.text-align; ignoring it.',
+		)
+		expect(warning).toHaveBeenCalledWith(
+			'Warning: Unrecognized style key "heading-color"; ignoring it.',
 		)
 	})
 

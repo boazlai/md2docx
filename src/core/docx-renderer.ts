@@ -9,9 +9,11 @@ import {
 	HeadingLevel,
 	LevelFormat,
 	LineRuleType,
+	PageBreak,
 	PageOrientation,
 	Packer,
 	Paragraph,
+	ShadingType,
 	Table,
 	TableCell,
 	TableRow,
@@ -31,6 +33,11 @@ type InlineFormat = {
 	code?: boolean
 	hyperlink?: boolean
 	underline?: boolean
+	strikethrough?: boolean
+	highlight?: string
+	highlightDefault?: string
+	fontFamily?: string
+	fontSize?: number
 }
 
 type InlineChild = TextRun | ExternalHyperlink
@@ -52,6 +59,203 @@ const markdown = new MarkdownIt({ html: true })
 	.use(bracketedSpans)
 	.use(dl)
 	.use(attrs)
+	.use(md => {
+		md.inline.ruler.before('emphasis', 'highlight', (state, silent) => {
+			const start = state.pos
+			if (state.src.slice(start, start + 2) !== '==') return false
+			const end = state.src.indexOf('==', start + 2)
+			if (end < 0 || end === start + 2) return false
+			if (silent) {
+				state.pos = end + 2
+				return true
+			}
+
+			const oldPosMax = state.posMax
+			state.push('highlight_open', 'mark', 1)
+			state.pos = start + 2
+			state.posMax = end
+			state.md.inline.tokenize(state)
+			state.push('highlight_close', 'mark', -1)
+			state.pos = end + 2
+			state.posMax = oldPosMax
+			return true
+		})
+	})
+
+function splitAttributeEntries(value: string): string[] {
+	const entries: string[] = []
+	let start = 0
+	let depth = 0
+	let quote: string | undefined
+
+	for (let index = 0; index < value.length; index += 1) {
+		const char = value[index]!
+		if (quote) {
+			if (char === quote && value[index - 1] !== '\\') quote = undefined
+		} else if (char === '"' || char === "'") {
+			quote = char
+		} else if (char === '(') {
+			depth += 1
+		} else if (char === ')') {
+			depth = Math.max(0, depth - 1)
+		} else if (char === ',' && depth === 0) {
+			entries.push(value.slice(start, index).trim())
+			start = index + 1
+		}
+	}
+
+	entries.push(value.slice(start).trim())
+	return entries.filter(Boolean)
+}
+
+function normalizeAttributeSyntax(source: string): string {
+	let result = ''
+	let index = 0
+	while (index < source.length) {
+		if (source[index] === '\\') {
+			result += source.slice(index, index + 2)
+			index += 2
+			continue
+		}
+		if (source[index] === '`') {
+			let tickCount = 1
+			while (source[index + tickCount] === '`') tickCount += 1
+			const marker = '`'.repeat(tickCount)
+			let closing = source.indexOf(marker, index + tickCount)
+			while (
+				closing >= 0
+				&& (
+					source[closing - 1] === '`'
+					|| source[closing + tickCount] === '`'
+				)
+			) {
+				closing = source.indexOf(marker, closing + tickCount)
+			}
+			if (closing < 0) {
+				result += source.slice(index)
+				break
+			}
+			result += source.slice(index, closing + tickCount)
+			index = closing + tickCount
+			continue
+		}
+		if (source[index] === '{') {
+			const closing = source.indexOf('}', index + 1)
+			const body = closing >= 0 ? source.slice(index + 1, closing) : ''
+			if (closing >= 0 && !/[\r\n]/.test(body)) {
+				result += normalizeAttributeBody(body, source.slice(index, closing + 1))
+				index = closing + 1
+				continue
+			}
+		}
+		result += source[index]
+		index += 1
+	}
+	return result
+}
+
+function normalizeAttributeBody(body: string, original: string): string {
+	if (!body.includes(':')) return original
+	const entries = splitAttributeEntries(body)
+	const normalized: string[] = []
+	for (const entry of entries) {
+		const match = /^([\w-]+)\s*:\s*(.+)$/.exec(entry)
+		if (match) {
+			const value = match[2]!.replaceAll('"', '\\"')
+			normalized.push(`${match[1]}="${value}"`)
+		} else if (/^[\w-]+$/.test(entry)) {
+			normalized.push(entry)
+		} else {
+			return original
+		}
+	}
+	return `{${normalized.join(' ')}}`
+}
+
+function parseMarkdownBlocks(
+	content: string,
+	state: RenderState,
+	style: DocxStyle,
+): DocxBlock[] {
+	const lines = content.split(/\r?\n/)
+	const blocks: DocxBlock[] = []
+	let segment: string[] = []
+	let isOpen = false
+
+	const flushSegment = (
+		isDefinitionList: boolean,
+		preserveTrailingBlankLines = false,
+	) => {
+		if (!segment.length) return
+		let trailingBlankLines = 0
+		if (preserveTrailingBlankLines) {
+			while (segment.at(-1)?.trim() === '') {
+				segment.pop()
+				trailingBlankLines += 1
+			}
+		}
+		const tokens = markdown.parse(normalizeAttributeSyntax(segment.join('\n')), {})
+		if (isDefinitionList) {
+			const blockTypes = tokens
+				.filter(token => token.level === 0)
+				.map(token => token.type)
+			if (
+				!blockTypes.includes('dl_open')
+				|| blockTypes.some(
+					type => type !== 'dl_open' && type !== 'dl_close',
+				)
+			) {
+				throw new Error(
+					':::definition-list blocks may contain only definition lists and blank lines',
+				)
+			}
+		}
+		blocks.push(...parseBlocks(tokens, state, style))
+		for (let index = 0; index < trailingBlankLines; index += 1) {
+			blocks.push(createEmptyParagraph(style))
+		}
+		segment = []
+	}
+
+	for (let index = 0; index < lines.length; index += 1) {
+		const line = lines[index]!
+		if (/^ {0,3}:::definition-list\s*$/.test(line)) {
+			if (isOpen) {
+				throw new Error('Nested :::definition-list blocks are not supported')
+			}
+			flushSegment(false, true)
+			isOpen = true
+			continue
+		}
+
+		if (/^ {0,3}:::page-break:::\s*$/.test(line)) {
+			if (isOpen) {
+				throw new Error(':::page-break::: is not allowed inside a definition list')
+			}
+			flushSegment(false, true)
+			blocks.push(new Paragraph({ children: [new PageBreak()] }))
+			continue
+		}
+
+		if (/^ {0,3}:::\s*$/.test(line)) {
+			if (!isOpen) {
+				throw new Error('Unexpected closing :::definition-list block')
+			}
+			flushSegment(true)
+			isOpen = false
+			continue
+		}
+
+		segment.push(line)
+	}
+
+	if (isOpen) {
+		throw new Error('Unclosed :::definition-list block')
+	}
+
+	flushSegment(false)
+	return blocks
+}
 
 const PAGE_DIMENSIONS = {
 	A4: { width: 11906, height: 16838 },
@@ -87,6 +291,42 @@ const visibleBorders = {
 	insideVertical: { style: BorderStyle.SINGLE, size: 4, color: '808080' },
 }
 
+const supportedStyleAttributes = new Set([
+	'bold',
+	'italic',
+	'underline',
+	'strikethrough',
+	'highlight',
+	'font-family',
+	'font-size',
+	'text-align',
+	'indent',
+	'line-height',
+	'margin-top',
+	'margin-bottom',
+])
+
+const namedColors: Record<string, string> = {
+	black: '000000',
+	silver: 'C0C0C0',
+	gray: '808080',
+	grey: '808080',
+	white: 'FFFFFF',
+	maroon: '800000',
+	red: 'FF0000',
+	purple: '800080',
+	fuchsia: 'FF00FF',
+	green: '008000',
+	lime: '00FF00',
+	olive: '808000',
+	yellow: 'FFFF00',
+	navy: '000080',
+	blue: '0000FF',
+	teal: '008080',
+	aqua: '00FFFF',
+	orange: 'FFA500',
+}
+
 function tokenAt(tokens: Token[], index: number): Token {
 	const token = tokens[index]
 	if (!token) throw new Error('Unexpected end of Markdown token stream')
@@ -116,7 +356,10 @@ function readSupportedClasses(
 	supportedClasses: readonly string[],
 ): string[] {
 	const unsupportedAttributes = (token.attrs ?? []).filter(
-		([name, value]) => name !== 'class' && !(name === ':' && value === ''),
+		([name, value]) =>
+			name !== 'class'
+			&& !(name === ':' && value === '')
+			&& !supportedStyleAttributes.has(name),
 	)
 	if (unsupportedAttributes.length) {
 		throw new Error(
@@ -137,6 +380,107 @@ function readSupportedClasses(
 	return classes
 }
 
+function readStyleAttributes(
+	token: Token,
+	allowed: readonly string[],
+): Map<string, string> {
+	const result = new Map<string, string>()
+	for (const [name, value] of token.attrs ?? []) {
+		if (name === 'class' || (name === ':' && value === '')) continue
+		if (!supportedStyleAttributes.has(name) || !allowed.includes(name)) {
+			throw new Error(
+				`md-docx does not support the "${name}" attribute on ${token.type}`,
+			)
+		}
+		if (
+			['bold', 'italic', 'underline', 'strikethrough'].includes(name)
+			&& value !== ''
+			&& value !== 'true'
+		) {
+			throw new Error(`The ${name} attribute does not accept a value`)
+		}
+		result.set(name, value)
+	}
+	return result
+}
+
+function resolveHighlightColor(value: string): string {
+	const normalized = value.trim().toLowerCase()
+	const named = namedColors[normalized]
+	if (named) return named
+
+	const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(value.trim())
+	if (hex) {
+		const digits = hex[1]!
+		return digits.length === 3 ?
+				[...digits].map(digit => `${digit}${digit}`).join('').toUpperCase()
+			:	digits.toUpperCase()
+	}
+
+	const rgb = /^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$/i.exec(
+		value.trim(),
+	)
+	if (rgb) {
+		const channels = rgb.slice(1).map(Number)
+		if (channels.every(channel => channel <= 255)) {
+			return channels.map(channel => channel.toString(16).padStart(2, '0')).join('')
+		}
+	}
+
+	throw new Error(
+		`Invalid highlight color "${value}"; use a supported color name, hex, or rgb() value`,
+	)
+}
+
+function toTwips(value: string, defaultUnit: 'in' | 'pt'): number {
+	const match = /^(\d+(?:\.\d+)?)(in|cm|mm|pt)?$/i.exec(value.trim())
+	if (!match) throw new Error(`Invalid measurement: "${value}"`)
+	const amount = Number(match[1])
+	const unit = (match[2]?.toLowerCase() ?? defaultUnit)
+	const maxAmount = { in: 25, cm: 63.5, mm: 635, pt: 1800 }
+	if (amount > maxAmount[unit as keyof typeof maxAmount]) {
+		throw new Error(`Measurement is too large: "${value}"`)
+	}
+	const twipsPerUnit = { in: 1440, cm: 567, mm: 56.7, pt: 20 }
+	return Math.round(amount * twipsPerUnit[unit as keyof typeof twipsPerUnit])
+}
+
+function resolveIndent(value: string | number | undefined): {
+	spaces: number
+	left?: number
+} {
+	if (value === undefined) return { spaces: 0 }
+	if (typeof value === 'number') {
+		if (!Number.isInteger(value) || value < 0 || value > 32) {
+			throw new Error('indent counts must be between 0 and 32')
+		}
+		return { spaces: value }
+	}
+	if (/^\d+$/.test(value)) {
+		const spaces = Number(value)
+		if (spaces > 32) throw new Error('indent counts must be between 0 and 32')
+		return { spaces }
+	}
+	return { spaces: 0, left: toTwips(value, 'in') }
+}
+
+function getIndentWidth(
+	indent: { spaces: number; left?: number },
+): number {
+	if (indent.left !== undefined) return indent.left
+	return indent.spaces * 720
+}
+
+function resolveFontSize(value: string): number {
+	const match = /^(\d+(?:\.\d+)?)(?:pt)?$/i.exec(value.trim())
+	if (!match) throw new Error(`Invalid font-size value "${value}"`)
+	const points = Number(match[1])
+	if (points <= 0 || points > 72) {
+		throw new Error('font-size must be greater than 0 and at most 72 pt')
+	}
+	return Math.round(points * 2)
+}
+
 function assertNoClassAttribute(token: Token): void {
 	if (token.attrGet('class') !== null) {
 		throw new Error(`md-docx does not support classes on ${token.type}`)
@@ -147,10 +491,57 @@ function getParagraphSpacing(style: DocxStyle): number {
 	return Math.round((style['paragraph-spacing'] ?? 0) * 20)
 }
 
+function getParagraphLineSpacing(style: DocxStyle, lineHeight?: string): number {
+	const value = lineHeight === undefined ? style['line-height'] ?? 1.15 : Number(lineHeight)
+	if (!Number.isFinite(value) || value < 0.5 || value > 4) {
+		throw new Error('line-height must be between 0.5 and 4')
+	}
+	return Math.round(value * 240)
+}
+
+function getParagraphAlignment(style: DocxStyle): ParagraphAlignment {
+	switch (style['text-align'] ?? 'left') {
+		case 'center':
+			return AlignmentType.CENTER
+		case 'right':
+			return AlignmentType.RIGHT
+		case 'justify':
+			return AlignmentType.JUSTIFIED
+		default:
+			return AlignmentType.LEFT
+	}
+}
+
+function getAlignment(value: string | undefined, style: DocxStyle): ParagraphAlignment {
+	switch (value ?? style['text-align'] ?? 'left') {
+		case 'center':
+			return AlignmentType.CENTER
+		case 'right':
+			return AlignmentType.RIGHT
+		case 'justify':
+			return AlignmentType.JUSTIFIED
+		case 'left':
+			return AlignmentType.LEFT
+		default:
+			throw new Error(`Invalid text-align value "${value}"`)
+	}
+}
+
 function createEmptyParagraph(style: DocxStyle): Paragraph {
+	const indent = resolveIndent(style.indent)
+	const leftIndent = getIndentWidth(indent)
 	return new Paragraph({
 		text: '',
-		spacing: { after: getParagraphSpacing(style) },
+		indent: leftIndent === 0 ? undefined : { left: leftIndent },
+		alignment: getParagraphAlignment(style),
+		spacing: {
+			before: Math.round((style['margin-top'] ?? 0) * 20),
+			after: Math.round(
+				(style['margin-bottom'] ?? style['paragraph-spacing'] ?? 0) * 20,
+			),
+			line: getParagraphLineSpacing(style),
+			lineRule: LineRuleType.AUTO,
+		},
 	})
 }
 
@@ -174,12 +565,19 @@ function getContentEndLine(token: Token): number | undefined {
 }
 
 function makeTextRun(text: string, format: InlineFormat): TextRun {
+	const color = format.highlight ? resolveHighlightColor(format.highlight) : undefined
 	return new TextRun({
 		text,
 		bold: format.bold,
 		italics: format.italics,
+		strike: format.strikethrough,
 		underline: format.underline ? { type: UnderlineType.SINGLE } : undefined,
-		font: format.code ? 'Consolas' : undefined,
+		shading:
+			color ?
+				{ fill: color, color: 'auto', type: ShadingType.CLEAR }
+			:	undefined,
+		font: format.code ? 'Consolas' : format.fontFamily,
+		size: format.fontSize,
 		style: format.hyperlink ? 'Hyperlink' : undefined,
 	})
 }
@@ -233,19 +631,57 @@ function renderInline(
 
 		if (token.type === 'span_open') {
 			const classes = readSupportedClasses(token, ['underline'])
-			if (!classes.includes('underline')) {
-				throw new Error('md-docx supports only the .underline span class')
-			}
+			const attributes = readStyleAttributes(token, [
+				'bold',
+				'italic',
+				'underline',
+				'strikethrough',
+				'highlight',
+				'font-family',
+				'font-size',
+			])
 			const closeIndex = findClosingToken(
 				tokens,
 				index,
 				'span_open',
 				'span_close',
 			)
+			const spanFormat: InlineFormat = {
+				...format,
+				bold: format.bold || attributes.has('bold'),
+				italics: format.italics || attributes.has('italic'),
+				underline:
+					format.underline
+					|| attributes.has('underline')
+					|| classes.includes('underline'),
+				strikethrough:
+					format.strikethrough || attributes.has('strikethrough'),
+				highlight: attributes.get('highlight') ?? format.highlight,
+				fontFamily: attributes.get('font-family') ?? format.fontFamily,
+				fontSize:
+					attributes.has('font-size') ?
+						resolveFontSize(attributes.get('font-size')!)
+					:	format.fontSize,
+			}
+			children.push(
+				...renderInline(tokens.slice(index + 1, closeIndex), spanFormat),
+			)
+			index = closeIndex + 1
+			continue
+		}
+
+		if (token.type === 'highlight_open') {
+			const closeIndex = findClosingToken(
+				tokens,
+				index,
+				'highlight_open',
+				'highlight_close',
+			)
 			children.push(
 				...renderInline(tokens.slice(index + 1, closeIndex), {
 					...format,
-					underline: true,
+					highlight:
+						format.highlight ?? format.highlightDefault ?? 'yellow',
 				}),
 			)
 			index = closeIndex + 1
@@ -256,13 +692,8 @@ function renderInline(
 			throw new Error('md-docx does not support Markdown images')
 		}
 
-		if (
-			token.type === 'html_inline'
-			|| token.type === 'html_block'
-			|| token.type === 's_open'
-			|| token.type === 's_close'
-		) {
-			throw new Error('md-docx does not support raw HTML or strikethrough')
+		if (token.type === 'html_inline' || token.type === 'html_block') {
+			throw new Error('md-docx does not support raw HTML')
 		}
 
 		if (token.type === 'strong_open' || token.type === 'em_open') {
@@ -272,9 +703,23 @@ function renderInline(
 			const nestedFormat =
 				token.type === 'strong_open' ?
 					{ ...format, bold: true }
+				: token.markup === '*' ?
+					{ ...format, underline: true }
 				:	{ ...format, italics: true }
 			children.push(
 				...renderInline(tokens.slice(index + 1, closeIndex), nestedFormat),
+			)
+			index = closeIndex + 1
+			continue
+		}
+
+		if (token.type === 's_open') {
+			const closeIndex = findClosingToken(tokens, index, 's_open', 's_close')
+			children.push(
+				...renderInline(tokens.slice(index + 1, closeIndex), {
+					...format,
+					strikethrough: true,
+				}),
 			)
 			index = closeIndex + 1
 			continue
@@ -309,8 +754,10 @@ function renderInline(
 		if (
 			token.type === 'strong_close'
 			|| token.type === 'em_close'
+			|| token.type === 's_close'
 			|| token.type === 'link_close'
 			|| token.type === 'span_close'
+			|| token.type === 'highlight_close'
 		) {
 			index += 1
 			continue
@@ -350,6 +797,9 @@ function readInlineParagraph(
 	children: InlineChild[]
 	leftIndent?: number
 	alignment?: ParagraphAlignment
+	spacingBefore: number
+	spacingAfter: number
+	lineSpacing: number
 	nextIndex: number
 } {
 	const inline = tokenAt(tokens, start + 1)
@@ -363,24 +813,69 @@ function readInlineParagraph(
 		'indent',
 		'justify-center',
 	])
-	const leftIndent = classes.includes('indent') ? 720 : undefined
+	const blockToken = tokenAt(tokens, start)
+	const attributes = readStyleAttributes(blockToken, [
+		'text-align',
+		'indent',
+		'line-height',
+		'margin-top',
+		'margin-bottom',
+		'highlight',
+		'font-family',
+		'font-size',
+		'bold',
+		'italic',
+		'underline',
+		'strikethrough',
+	])
+	const indent = resolveIndent(attributes.get('indent') ?? style.indent)
+	const leftIndent =
+		(classes.includes('indent') ? 720 : 0)
+		+ getIndentWidth(indent)
+	const fontSize =
+		attributes.has('font-size') ?
+			resolveFontSize(attributes.get('font-size')!)
+		:	undefined
 	const alignment =
-		classes.includes('justify-center') ? AlignmentType.CENTER : undefined
-	const children = renderInline(inline.children ?? [], {
-		underline: classes.includes('underline'),
-	})
+		classes.includes('justify-center') ?
+			AlignmentType.CENTER
+		:	getAlignment(attributes.get('text-align'), style)
+	const format: InlineFormat = {
+		bold: attributes.has('bold'),
+		italics: attributes.has('italic'),
+		underline: classes.includes('underline') || attributes.has('underline'),
+		strikethrough: attributes.has('strikethrough'),
+		highlight: attributes.get('highlight'),
+		highlightDefault: style.highlight,
+		fontFamily: attributes.get('font-family'),
+		fontSize,
+	}
+	const children = renderInline(inline.children ?? [], format)
+	const spacingBefore =
+		attributes.has('margin-top') ?
+			toTwips(attributes.get('margin-top')!, 'pt')
+		:	Math.round((style['margin-top'] ?? 0) * 20)
+	const spacingAfter =
+		attributes.has('margin-bottom') ?
+			toTwips(attributes.get('margin-bottom')!, 'pt')
+		:	Math.round((style['margin-bottom'] ?? style['paragraph-spacing'] ?? 0) * 20)
+	const lineSpacing = getParagraphLineSpacing(
+		style,
+		attributes.get('line-height'),
+	)
 	return {
 		paragraph: new Paragraph({
 			children,
-			indent: leftIndent === undefined ? undefined : { left: leftIndent },
+			indent: leftIndent === 0 ? undefined : { left: leftIndent },
 			alignment,
-			spacing: {
-				after: getParagraphSpacing(style),
-			},
+			spacing: { before: spacingBefore, after: spacingAfter, line: lineSpacing },
 		}),
 		children,
-		leftIndent,
+		leftIndent: leftIndent || undefined,
 		alignment,
+		spacingBefore,
+		spacingAfter,
+		lineSpacing,
 		nextIndex: start + 3,
 	}
 }
@@ -409,7 +904,7 @@ function makeNumberingLevels(
 			alignment: AlignmentType.LEFT,
 			style: {
 				paragraph: {
-					indent: { left: 720 * (level + 1), hanging: 360 },
+					indent: { left: 567 * (level + 1), hanging: 567 },
 				},
 			},
 		}
@@ -485,7 +980,9 @@ function parseList(
 							indent: Object.keys(indent).length ? indent : undefined,
 							alignment: result.alignment,
 							spacing: {
-								after: getParagraphSpacing(style),
+								before: result.spacingBefore,
+								after: result.spacingAfter,
+								line: result.lineSpacing,
 							},
 						})
 					:	new Paragraph({
@@ -496,7 +993,9 @@ function parseList(
 							bullet: ordered ? undefined : { level: depth },
 							indent: Object.keys(indent).length ? indent : undefined,
 							spacing: {
-								after: getParagraphSpacing(style),
+								before: result.spacingBefore,
+								after: result.spacingAfter,
+								line: result.lineSpacing,
 							},
 						})
 				blocks.push(paragraph)
@@ -529,6 +1028,7 @@ function parseList(
 			blocks.push(
 				new Paragraph({
 					text: '',
+					alignment: getParagraphAlignment(style),
 					numbering:
 						ordered ? { reference: reference!, level: depth } : undefined,
 					bullet: ordered ? undefined : { level: depth },
@@ -571,7 +1071,9 @@ function parseDefinitionList(
 			throw new Error('Unexpected Markdown definition term')
 		}
 		rowCount += 1
-		const labelChildren = renderInline(label.children ?? [])
+		const labelChildren = renderInline(label.children ?? [], {
+			highlightDefault: style.highlight,
+		})
 		let rowEndLine = getContentEndLine(label)
 		let hasDefinition = false
 		index += 3
@@ -611,7 +1113,11 @@ function parseDefinitionList(
 							:	{ left: result.leftIndent },
 						alignment: result.alignment,
 						tabStops: [{ type: TabStopType.LEFT, position: definitionTabStop }],
-						spacing: { after: getParagraphSpacing(style) },
+						spacing: {
+							before: result.spacingBefore,
+							after: result.spacingAfter,
+							line: result.lineSpacing,
+						},
 					}),
 				)
 				hasDefinition = true
@@ -628,7 +1134,15 @@ function parseDefinitionList(
 			blocks.push(
 				new Paragraph({
 					children: labelChildren,
-					spacing: { after: getParagraphSpacing(style) },
+					alignment: getParagraphAlignment(style),
+					spacing: {
+						before: Math.round((style['margin-top'] ?? 0) * 20),
+						after: Math.round(
+							(style['margin-bottom'] ?? style['paragraph-spacing'] ?? 0) * 20,
+						),
+						line: getParagraphLineSpacing(style),
+						lineRule: LineRuleType.AUTO,
+					},
 				}),
 			)
 		}
@@ -706,9 +1220,13 @@ function parseTable(
 				paragraphs: [
 					renderInline(inline.children ?? [], {
 						bold: section === 'head' || cellOpen.type === 'th_open',
+						highlightDefault: style.highlight,
 					}),
 				],
-				align: getCellAlignment(cellOpen.attrGet('style')),
+				align: getCellAlignment(
+					cellOpen.attrGet('style'),
+					getParagraphAlignment(style),
+				),
 			})
 			index += 3
 		}
@@ -736,10 +1254,14 @@ function parseTable(
 	}
 }
 
-function getCellAlignment(style: string | null): ParagraphAlignment {
-	if (style?.includes('text-align:center')) return AlignmentType.CENTER
-	if (style?.includes('text-align:right')) return AlignmentType.RIGHT
-	return AlignmentType.LEFT
+function getCellAlignment(
+	cellStyle: string | null,
+	defaultAlignment: ParagraphAlignment,
+): ParagraphAlignment {
+	if (cellStyle?.includes('text-align:center')) return AlignmentType.CENTER
+	if (cellStyle?.includes('text-align:right')) return AlignmentType.RIGHT
+	if (cellStyle?.includes('text-align:left')) return AlignmentType.LEFT
+	return defaultAlignment
 }
 
 function createTable(
@@ -817,9 +1339,7 @@ function parseBlocks(
 				.split('\n')
 				.map(line => markdown.parse(line, {}))
 			const hasLineAttributes = lineTokens.some(
-				line =>
-					line[0]?.type === 'paragraph_open'
-					&& line[0].attrGet('class') !== null,
+				line => line[0]?.type === 'paragraph_open' && !!line[0].attrs?.length,
 			)
 
 			if (hasLineAttributes) {
@@ -849,19 +1369,66 @@ function parseBlocks(
 				'indent',
 				'justify-center',
 			])
-			const leftIndent = classes.includes('indent') ? 720 : undefined
+			const attributes = readStyleAttributes(token, [
+				'text-align',
+				'indent',
+				'line-height',
+				'margin-top',
+				'margin-bottom',
+				'highlight',
+				'font-family',
+				'font-size',
+				'bold',
+				'italic',
+				'underline',
+				'strikethrough',
+			])
+			const indent = resolveIndent(attributes.get('indent') ?? style.indent)
+			const fontSize =
+				attributes.has('font-size') ?
+					resolveFontSize(attributes.get('font-size')!)
+				:	undefined
+			const leftIndent =
+				(classes.includes('indent') ? 720 : 0)
+				+ getIndentWidth(indent)
 			const alignment =
-				classes.includes('justify-center') ? AlignmentType.CENTER : undefined
+				classes.includes('justify-center') ?
+					AlignmentType.CENTER
+				:	getAlignment(attributes.get('text-align'), style)
+			const spacingBefore =
+				attributes.has('margin-top') ?
+					toTwips(attributes.get('margin-top')!, 'pt')
+				:	Math.round((style['margin-top'] ?? 0) * 20)
+			const spacingAfter =
+				attributes.has('margin-bottom') ?
+					toTwips(attributes.get('margin-bottom')!, 'pt')
+				:	Math.round(
+						(style['margin-bottom'] ?? style['paragraph-spacing'] ?? 0) * 20,
+					)
+			const format: InlineFormat = {
+				bold: attributes.has('bold'),
+				italics: attributes.has('italic'),
+				underline: classes.includes('underline') || attributes.has('underline'),
+				strikethrough: attributes.has('strikethrough'),
+				highlight: attributes.get('highlight'),
+				highlightDefault: style.highlight,
+				fontFamily: attributes.get('font-family'),
+				fontSize:
+					fontSize,
+			}
 			blocks.push(
 				new Paragraph({
-					children: renderInline(inline.children ?? [], {
-						underline: classes.includes('underline'),
-					}),
+					children: renderInline(inline.children ?? [], format),
 					heading: headingLevels[level - 1],
-					indent: leftIndent === undefined ? undefined : { left: leftIndent },
+					indent: leftIndent === 0 ? undefined : { left: leftIndent },
 					alignment,
 					spacing: {
-						after: getParagraphSpacing(style),
+						before: spacingBefore,
+						after: spacingAfter,
+						line: getParagraphLineSpacing(
+							style,
+							attributes.get('line-height'),
+						),
 					},
 				}),
 			)
@@ -955,7 +1522,7 @@ function getTableWidth(style: DocxStyle): number {
 
 function makeDocument(markdownContent: string, style: DocxStyle): Document {
 	const state: RenderState = { numbering: [], nextNumberingId: 1 }
-	const blocks = parseBlocks(markdown.parse(markdownContent, {}), state, style)
+	const blocks = parseMarkdownBlocks(markdownContent, state, style)
 	const fontFamily = style['font-family'] ?? 'Times New Roman'
 	const fontSize = Math.round((style['font-size'] ?? 12) * 2)
 	const lineSpacing = Math.round((style['line-height'] ?? 1.15) * 240)
@@ -964,7 +1531,15 @@ function makeDocument(markdownContent: string, style: DocxStyle): Document {
 		sections: [
 			{
 				properties: { page: resolvePage(style) },
-				children: blocks.length ? blocks : [new Paragraph({ text: '' })],
+				children:
+					blocks.length ?
+						blocks
+					:	[
+							new Paragraph({
+								text: '',
+								alignment: getParagraphAlignment(style),
+							}),
+						],
 			},
 		],
 		styles: {
@@ -975,7 +1550,10 @@ function makeDocument(markdownContent: string, style: DocxStyle): Document {
 						spacing: {
 							line: lineSpacing,
 							lineRule: LineRuleType.AUTO,
-							after: Math.round((style['paragraph-spacing'] ?? 0) * 20),
+							before: Math.round((style['margin-top'] ?? 0) * 20),
+							after: Math.round(
+								(style['margin-bottom'] ?? style['paragraph-spacing'] ?? 0) * 20,
+							),
 						},
 					},
 				},
